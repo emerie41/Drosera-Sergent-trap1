@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.17;
+
+/// @notice Validator Collusion Trap (test environment) — Drosera-compatible
+/// Adds Drosera required functions: collect(...) and shouldRespond(...).
+/// - Validators register (or admin registers them)
+/// - Validators sign messages off-chain: keccak256(abi.encodePacked(proposalHash, blockHeight))
+/// - Anyone can call collect(...) to submit signed evidence
+/// - shouldRespond(...) is a read-only check used by Drosera to know if trap should react
+///
+/// NOTE: Test/trap usage only.
+
+library ECDSA {
+    function tryRecover(bytes32 hash, bytes memory signature) internal pure returns (address, bool) {
+        if (signature.length != 65) {
+            return (address(0), false);
+        }
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        // solhint-disable-next-line no-inline-assembly
+        assembly {
+            r := mload(add(signature, 0x20))
+            s := mload(add(signature, 0x40))
+            v := byte(0, mload(add(signature, 0x60)))
+        }
+        if (v < 27) {
+            v += 27;
+        }
+        if (v != 27 && v != 28) {
+            return (address(0), false);
+        }
+        address signer = ecrecover(hash, v, r, s);
+        if (signer == address(0)) return (address(0), false);
+        return (signer, true);
+    }
+
+    function toEthSignedMessageHash(bytes32 hash) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", hash));
+    }
+}
+
+contract ValidatorCollusionTrap {
+    using ECDSA for bytes32;
+
+    address public admin;
+
+    uint256 public clusterThreshold; // how many validators constitute a cluster
+    uint256 public clusterWindow;    // seconds window to count cluster submissions
+
+    struct Validator {
+        bool registered;
+        string meta; // optional metadata (testnet key, name)
+    }
+
+    // Evidence of a submission
+    struct Submission {
+        address validator;
+        bytes32 proposalHash;
+        uint256 blockHeight;
+        uint256 timestamp;
+    }
+
+    mapping(address => Validator) public validators;
+    // blockHeight => validator => submission record (if any)
+    mapping(uint256 => mapping(address => Submission)) public submissionsByBlock;
+    // proposalHash => array of submission timestamps (for clustering checks)
+    mapping(bytes32 => uint256[]) internal proposalTimestamps;
+
+    // Uptime pulses: validator => array of pulse timestamps
+    mapping(address => uint256[]) public uptimePulses;
+
+    // Flags
+    mapping(address => bool) public flaggedDoubleSign;
+    mapping(bytes32 => bool) public flaggedCluster;
+
+    event ValidatorRegistered(address indexed validator, string meta);
+    event ValidatorDeregistered(address indexed validator);
+    event SubmissionRecorded(address indexed validator, bytes32 indexed proposalHash, uint256 indexed blockHeight, uint256 timestamp);
+    event DoubleSignDetected(address indexed validator, uint256 indexed blockHeight, bytes32 firstProposal, bytes32 secondProposal);
+    event ClusterDetected(bytes32 indexed proposalHash, uint256 count, uint256 windowSeconds);
+    event UptimePulseRecorded(address indexed validator, uint256 timestamp);
+    event ValidatorFlagged(address indexed validator, string reason);
+
+    // Drosera-specific events / interface
+    event Collected(address indexed reporter, address indexed signer, bytes32 proposalHash, uint256 blockHeight, uint256 timestamp);
+
+    modifier onlyAdmin() {
+        require(msg.sender == admin, "only admin");
+        _;
+    }
+
+    constructor(uint256 _clusterThreshold, uint256 _clusterWindow) {
+        admin = msg.sender;
+        clusterThreshold = _clusterThreshold;
+        clusterWindow = _clusterWindow;
+    }
+
+    /// @notice Admin can register known validator addresses (test environment)
+    function registerValidator(address v, string calldata meta) external onlyAdmin {
+        validators[v] = Validator({registered: true, meta: meta});
+        emit ValidatorRegistered(v, meta);
+    }
+
+    function deregisterValidator(address v) external onlyAdmin {
+        validators[v].registered = false;
+        emit ValidatorDeregistered(v);
+    }
+
+    /// @notice Drosera-compatible collect function: ingest signed attestation as evidence
+    /// This is the main method Drosera relayers can call.
+    function collect(bytes32 proposalHash, uint256 blockHeight, bytes calldata signature) external {
+        // Delegate to internal submit function and emit a Collected event
+        (address signer, uint256 ts) = _submitAttestationInternal(proposalHash, blockHeight, signature);
+        emit Collected(msg.sender, signer, proposalHash, blockHeight, ts);
+    }
+
+    /// @notice A legacy-style submit function kept for backwards compatibility
+    function submitAttestation(bytes32 proposalHash, uint256 blockHeight, bytes calldata signature) external {
+        _submitAttestationInternal(proposalHash, blockHeight, signature);
+    }
+
+    /// @dev Internal common implementation used by collect & submitAttestation
+    function _submitAttestationInternal(bytes32 proposalHash, uint256 blockHeight, bytes calldata signature) internal returns (address signer, uint256 ts) {
+        bytes32 payloadHash = keccak256(abi.encodePacked(proposalHash, blockHeight));
+        bytes32 ethHash = ECDSA.toEthSignedMessageHash(payloadHash);
+        (address recovered, bool ok) = ECDSA.tryRecover(ethHash, signature);
+        require(ok, "invalid signature");
+        require(validators[recovered].registered, "validator not registered");
+
+        ts = block.timestamp;
+        signer = recovered;
+
+        // Check existing submission for this validator at this block height
+        Submission storage prev = submissionsByBlock[blockHeight][signer];
+
+        if (prev.timestamp == 0) {
+            // first submission for this validator at this block height
+            submissionsByBlock[blockHeight][signer] = Submission({
+                validator: signer,
+                proposalHash: proposalHash,
+                blockHeight: blockHeight,
+                timestamp: ts
+            });
+        } else {
+            // previously submitted: check for double-signing (different proposalHash)
+            if (prev.proposalHash != proposalHash) {
+                flaggedDoubleSign[signer] = true;
+                emit DoubleSignDetected(signer, blockHeight, prev.proposalHash, proposalHash);
+                emit ValidatorFlagged(signer, "double-sign detected");
+            }
+            // update to latest evidence (keep earliest timestamp if you prefer)
+            submissionsByBlock[blockHeight][signer] = Submission({
+                validator: signer,
+                proposalHash: proposalHash,
+                blockHeight: blockHeight,
+                timestamp: ts
+            });
+        }
+
+        // Record timestamp for clustering checks
+        proposalTimestamps[proposalHash].push(ts);
+
+        emit SubmissionRecorded(signer, proposalHash, blockHeight, ts);
+
+        // Run lightweight cluster detection
+        _checkCluster(proposalHash);
+
+        return (signer, ts);
+    }
+
+    /// @dev check if many submissions for same proposalHash occur within clusterWindow
+    function _checkCluster(bytes32 proposalHash) internal {
+        uint256[] storage times = proposalTimestamps[proposalHash];
+        uint256 len = times.length;
+        if (len < clusterThreshold) return;
+
+        uint256 nowTs = block.timestamp;
+        uint256 count = 0;
+        uint256 cutoff = nowTs - clusterWindow;
+        for (uint i = len; i > 0; i--) {
+            uint256 t = times[i - 1];
+            if (t >= cutoff) {
+                count++;
+            }
+            if (count >= clusterThreshold) break;
+        }
+
+        if (count >= clusterThreshold && !flaggedCluster[proposalHash]) {
+            flaggedCluster[proposalHash] = true;
+            emit ClusterDetected(proposalHash, count, clusterWindow);
+        }
+    }
+
+    /// @notice Validators (or anyone acting on their behalf) can record uptime pulses
+    function recordUptimePulse(address validator) external {
+        require(validators[validator].registered, "validator not registered");
+        uptimePulses[validator].push(block.timestamp);
+        emit UptimePulseRecorded(validator, block.timestamp);
+    }
+
+    /// @notice Drosera-compatible read-only probe: would this attestation trigger a response?
+    /// - Returns true if the recovered signer would be double-sign flagged for blockHeight
+    ///   or if this attestation would make a cluster reach threshold within clusterWindow.
+    /// - Safe for Drosera to call before deciding to call `collect(...)`.
+    function shouldRespond(bytes32 proposalHash, uint256 blockHeight, bytes calldata signature) external view returns (bool) {
+        bytes32 payloadHash = keccak256(abi.encodePacked(proposalHash, blockHeight));
+        bytes32 ethHash = ECDSA.toEthSignedMessageHash(payloadHash);
+        (address signer, bool ok) = ECDSA.tryRecover(ethHash, signature);
+        if (!ok) return false;
+        if (!validators[signer].registered) return false;
+
+        // 1) Double-sign simulation
+        Submission storage prev = submissionsByBlock[blockHeight][signer];
+        if (prev.timestamp != 0 && prev.proposalHash != proposalHash) {
+            return true; // double-sign would be detected
+        }
+
+        // 2) Cluster simulation: count timestamps in window for this proposalHash
+        uint256[] storage times = proposalTimestamps[proposalHash];
+        uint256 len = times.length;
+        uint256 nowTs = block.timestamp;
+        uint256 cutoff = nowTs - clusterWindow;
+        uint256 count = 0;
+        // count existing timestamps within window
+        for (uint i = 0; i < len; i++) {
+            if (times[i] >= cutoff) {
+                count++;
+            }
+        }
+        // include this hypothetical submission
+        if (count + 1 >= clusterThreshold) {
+            return true;
+        }
+
+        // Could add other heuristics here (e.g., uptime pulse pattern simulation) if desired
+        return false;
+    }
+
+    /// @notice Admin can update cluster thresholds for tuning
+    function updateClusterConfig(uint256 _threshold, uint256 _windowSeconds) external onlyAdmin {
+        clusterThreshold = _threshold;
+        clusterWindow = _windowSeconds;
+    }
+
+    /// view helpers
+    function getProposalTimestamps(bytes32 proposalHash) external view returns (uint256[] memory) {
+        return proposalTimestamps[proposalHash];
+    }
+
+    function getValidatorPulses(address validator) external view returns (uint256[] memory) {
+        return uptimePulses[validator];
+    }
+
+    /// quick evidence export function (packs a previously-recorded submission)
+    function getSubmission(uint256 blockHeight, address validator) external view returns (Submission memory) {
+        return submissionsByBlock[blockHeight][validator];
+    }
+}
